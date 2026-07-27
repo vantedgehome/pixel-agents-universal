@@ -61,11 +61,14 @@ import type { LayoutWatcher } from './layoutPersistence.js';
 import { readLayoutFromFile, watchLayoutFile, writeLayoutToFile } from './layoutPersistence.js';
 import type { AgentState } from './types.js';
 
+type EventWebviewFactory = (webview: vscode.Webview) => vscode.Webview;
+
 export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   nextAgentId = { current: 1 };
   nextTerminalIndex = { current: 1 };
   agents = new Map<number, AgentState>();
   webviewView: vscode.WebviewView | undefined;
+  private eventWebview: vscode.Webview | undefined;
 
   // Per-agent timers
   fileWatchers = new Map<number, fs.FSWatcher>();
@@ -103,7 +106,10 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   // ServerConfig is not stored as a field; use this.pixelAgentsServer?.getConfig() if needed.
   private hookEventHandler: HookEventHandler | null = null;
 
-  constructor(private readonly context: vscode.ExtensionContext) {
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly createEventWebview: EventWebviewFactory,
+  ) {
     this.initHooks();
   }
 
@@ -112,7 +118,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
   }
 
   private get webview(): vscode.Webview | undefined {
-    return this.webviewView?.webview;
+    return this.eventWebview;
   }
 
   private persistAgents = (): void => {
@@ -243,6 +249,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
 
   resolveWebviewView(webviewView: vscode.WebviewView) {
     this.webviewView = webviewView;
+    this.eventWebview = this.createEventWebview(webviewView.webview);
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = getWebviewContent(webviewView.webview, this.extensionUri);
 
@@ -299,7 +306,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
               this.jsonlPollTimers,
               this.persistAgents,
             );
-            webviewView.webview.postMessage({ type: 'agentClosed', id: message.id });
+            this.webview?.postMessage({ type: 'agentClosed', id: message.id });
           }
         }
       } else if (message.type === 'saveAgentSeats') {
@@ -705,7 +712,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
       for (const [id, agent] of this.agents) {
         if (agent.terminalRef && agent.terminalRef === terminal) {
           this.activeAgentId.current = id;
-          webviewView.webview.postMessage({ type: 'agentSelected', id });
+          this.webview?.postMessage({ type: 'agentSelected', id });
           break;
         }
       }
@@ -730,7 +737,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
             this.jsonlPollTimers,
             this.persistAgents,
           );
-          webviewView.webview.postMessage({ type: 'agentClosed', id });
+          this.webview?.postMessage({ type: 'agentClosed', id });
         }
       }
     });

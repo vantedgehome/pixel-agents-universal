@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 
+import type { AgentEvent, AgentEventsMessage } from '../../../shared/agentEvents.ts';
 import { playDoneSound, playPermissionSound, setSoundEnabled } from '../notificationSound.js';
 import type { OfficeState } from '../office/engine/officeState.js';
 import { setFloorSprites } from '../office/floorTiles.js';
 import { buildDynamicCatalog } from '../office/layout/furnitureCatalog.js';
 import { migrateLayoutColors } from '../office/layout/layoutSerializer.js';
 import { setCharacterTemplates } from '../office/sprites/spriteData.js';
-import { extractToolName } from '../office/toolUtils.js';
 import type { OfficeLayout, ToolActivity } from '../office/types.js';
 import { setWallSprites } from '../office/wallTiles.js';
 import { vscode } from '../vscodeApi.js';
@@ -117,6 +117,234 @@ export function useExtensionMessages(
       folderName?: string;
     }> = [];
 
+    const handleAgentEvent = (event: AgentEvent, os: OfficeState): void => {
+      const id = event.agentId;
+      switch (event.type) {
+        case 'agent.created':
+          setAgents((prev) => (prev.includes(id) ? prev : [...prev, id]));
+          setSelectedAgent(id);
+          os.addAgent(id, undefined, undefined, undefined, undefined, event.folderName);
+          saveAgentSeats(os);
+          break;
+        case 'agent.removed':
+          setAgents((prev) => prev.filter((agentId) => agentId !== id));
+          setSelectedAgent((prev) => (prev === id ? null : prev));
+          setAgentTools((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          setAgentStatuses((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          setSubagentTools((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          os.removeAllSubagents(id);
+          setSubagentCharacters((prev) => prev.filter((child) => child.parentAgentId !== id));
+          os.removeAgent(id);
+          break;
+        case 'agent.focused':
+          setSelectedAgent(id);
+          break;
+        case 'activity.started': {
+          const { activity, permissionPending } = event;
+          setAgentTools((prev) => {
+            const list = prev[id] || [];
+            if (list.some((tool) => tool.toolId === activity.id)) return prev;
+            return {
+              ...prev,
+              [id]: [
+                ...list,
+                {
+                  toolId: activity.id,
+                  status: activity.label,
+                  done: false,
+                  permissionWait: permissionPending || false,
+                },
+              ],
+            };
+          });
+          os.setAgentTool(id, activity.kind);
+          os.setAgentActive(id, true);
+          if (!permissionPending) {
+            os.clearPermissionBubble(id);
+          }
+          break;
+        }
+        case 'activity.completed':
+          setAgentTools((prev) => {
+            const list = prev[id];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [id]: list.map((tool) =>
+                tool.toolId === event.activityId ? { ...tool, done: true } : tool,
+              ),
+            };
+          });
+          break;
+        case 'activity.cleared':
+          setAgentTools((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          setSubagentTools((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          os.removeAllSubagents(id);
+          setSubagentCharacters((prev) => prev.filter((child) => child.parentAgentId !== id));
+          os.setAgentTool(id, null);
+          os.clearPermissionBubble(id);
+          break;
+        case 'presence.changed':
+          setAgentStatuses((prev) => {
+            if (event.state === 'active') {
+              if (!(id in prev)) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            }
+            return { ...prev, [id]: event.state };
+          });
+          os.setAgentActive(id, event.state === 'active');
+          if (event.state === 'waiting') {
+            os.showWaitingBubble(id);
+            playDoneSound();
+          }
+          break;
+        case 'permission.requested':
+          setAgentTools((prev) => {
+            const list = prev[id];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [id]: list.map((tool) => (tool.done ? tool : { ...tool, permissionWait: true })),
+            };
+          });
+          os.showPermissionBubble(id);
+          playPermissionSound();
+          break;
+        case 'permission.cleared':
+          setAgentTools((prev) => {
+            const list = prev[id];
+            if (!list) return prev;
+            const hasPermission = list.some((tool) => tool.permissionWait);
+            if (!hasPermission) return prev;
+            return {
+              ...prev,
+              [id]: list.map((tool) =>
+                tool.permissionWait ? { ...tool, permissionWait: false } : tool,
+              ),
+            };
+          });
+          os.clearPermissionBubble(id);
+          for (const [subId, meta] of os.subagentMeta) {
+            if (meta.parentAgentId === id) {
+              os.clearPermissionBubble(subId);
+            }
+          }
+          break;
+        case 'child.started': {
+          const subId = os.addSubagent(id, event.parentActivityId);
+          setSubagentCharacters((prev) => {
+            if (prev.some((child) => child.id === subId)) return prev;
+            return [
+              ...prev,
+              {
+                id: subId,
+                parentAgentId: id,
+                parentToolId: event.parentActivityId,
+                label: event.label,
+              },
+            ];
+          });
+          break;
+        }
+        case 'child.activity.started': {
+          const { activity, parentActivityId } = event;
+          setSubagentTools((prev) => {
+            const agentSubs = prev[id] || {};
+            const list = agentSubs[parentActivityId] || [];
+            if (list.some((tool) => tool.toolId === activity.id)) return prev;
+            return {
+              ...prev,
+              [id]: {
+                ...agentSubs,
+                [parentActivityId]: [
+                  ...list,
+                  { toolId: activity.id, status: activity.label, done: false },
+                ],
+              },
+            };
+          });
+          const subId = os.getSubagentId(id, parentActivityId);
+          if (subId !== null) {
+            os.setAgentTool(subId, activity.kind);
+            os.setAgentActive(subId, true);
+          }
+          break;
+        }
+        case 'child.activity.completed':
+          setSubagentTools((prev) => {
+            const agentSubs = prev[id];
+            if (!agentSubs) return prev;
+            const list = agentSubs[event.parentActivityId];
+            if (!list) return prev;
+            return {
+              ...prev,
+              [id]: {
+                ...agentSubs,
+                [event.parentActivityId]: list.map((tool) =>
+                  tool.toolId === event.activityId ? { ...tool, done: true } : tool,
+                ),
+              },
+            };
+          });
+          break;
+        case 'child.permission.requested': {
+          const subId = os.getSubagentId(id, event.parentActivityId);
+          if (subId !== null) {
+            os.showPermissionBubble(subId);
+          }
+          break;
+        }
+        case 'child.removed':
+          setSubagentTools((prev) => {
+            const agentSubs = prev[id];
+            if (!agentSubs || !(event.parentActivityId in agentSubs)) return prev;
+            const next = { ...agentSubs };
+            delete next[event.parentActivityId];
+            if (Object.keys(next).length === 0) {
+              const outer = { ...prev };
+              delete outer[id];
+              return outer;
+            }
+            return { ...prev, [id]: next };
+          });
+          os.removeSubagent(id, event.parentActivityId);
+          setSubagentCharacters((prev) =>
+            prev.filter(
+              (child) =>
+                !(child.parentAgentId === id && child.parentToolId === event.parentActivityId),
+            ),
+          );
+          break;
+      }
+    };
+
     const handler = (e: MessageEvent) => {
       const msg = e.data;
       const os = getOfficeState();
@@ -149,39 +377,10 @@ export function useExtensionMessages(
         if (os.characters.size > 0) {
           saveAgentSeats(os);
         }
-      } else if (msg.type === 'agentCreated') {
-        const id = msg.id as number;
-        const folderName = msg.folderName as string | undefined;
-        setAgents((prev) => (prev.includes(id) ? prev : [...prev, id]));
-        setSelectedAgent(id);
-        os.addAgent(id, undefined, undefined, undefined, undefined, folderName);
-        saveAgentSeats(os);
-      } else if (msg.type === 'agentClosed') {
-        const id = msg.id as number;
-        setAgents((prev) => prev.filter((a) => a !== id));
-        setSelectedAgent((prev) => (prev === id ? null : prev));
-        setAgentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setAgentStatuses((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setSubagentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        // Remove all sub-agent characters belonging to this agent
-        os.removeAllSubagents(id);
-        setSubagentCharacters((prev) => prev.filter((s) => s.parentAgentId !== id));
-        os.removeAgent(id);
+      } else if (msg.type === 'agentEvents') {
+        for (const event of (msg as AgentEventsMessage).events) {
+          handleAgentEvent(event, os);
+        }
       } else if (msg.type === 'existingAgents') {
         const incoming = msg.agents as number[];
         const meta = (msg.agentMeta || {}) as Record<
@@ -210,185 +409,6 @@ export function useExtensionMessages(
           }
           return merged.sort((a, b) => a - b);
         });
-      } else if (msg.type === 'agentToolStart') {
-        const id = msg.id as number;
-        const toolId = msg.toolId as string;
-        const status = msg.status as string;
-        const permissionActive = msg.permissionActive as boolean | undefined;
-        setAgentTools((prev) => {
-          const list = prev[id] || [];
-          if (list.some((t) => t.toolId === toolId)) return prev;
-          return {
-            ...prev,
-            [id]: [
-              ...list,
-              { toolId, status, done: false, permissionWait: permissionActive || false },
-            ],
-          };
-        });
-        const toolName = (msg.toolName as string | undefined) ?? extractToolName(status);
-        os.setAgentTool(id, toolName);
-        os.setAgentActive(id, true);
-        // Don't clear the permission bubble if the hook already confirmed permission is needed
-        if (!permissionActive) {
-          os.clearPermissionBubble(id);
-        }
-        // Create sub-agent character for Task/Agent tool subtasks
-        if (toolName === 'Task' || toolName === 'Agent') {
-          const label = status.startsWith('Subtask:') ? status.slice('Subtask:'.length).trim() : '';
-          const subId = os.addSubagent(id, toolId);
-          setSubagentCharacters((prev) => {
-            if (prev.some((s) => s.id === subId)) return prev;
-            return [...prev, { id: subId, parentAgentId: id, parentToolId: toolId, label }];
-          });
-        }
-      } else if (msg.type === 'agentToolDone') {
-        const id = msg.id as number;
-        const toolId = msg.toolId as string;
-        setAgentTools((prev) => {
-          const list = prev[id];
-          if (!list) return prev;
-          return {
-            ...prev,
-            [id]: list.map((t) => (t.toolId === toolId ? { ...t, done: true } : t)),
-          };
-        });
-      } else if (msg.type === 'agentToolsClear') {
-        const id = msg.id as number;
-        setAgentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setSubagentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        // Remove all sub-agent characters belonging to this agent
-        os.removeAllSubagents(id);
-        setSubagentCharacters((prev) => prev.filter((s) => s.parentAgentId !== id));
-        os.setAgentTool(id, null);
-        os.clearPermissionBubble(id);
-      } else if (msg.type === 'agentSelected') {
-        const id = msg.id as number;
-        setSelectedAgent(id);
-      } else if (msg.type === 'agentStatus') {
-        const id = msg.id as number;
-        const status = msg.status as string;
-        setAgentStatuses((prev) => {
-          if (status === 'active') {
-            if (!(id in prev)) return prev;
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          }
-          return { ...prev, [id]: status };
-        });
-        os.setAgentActive(id, status === 'active');
-        if (status === 'waiting') {
-          os.showWaitingBubble(id);
-          playDoneSound();
-        }
-      } else if (msg.type === 'agentToolPermission') {
-        const id = msg.id as number;
-        setAgentTools((prev) => {
-          const list = prev[id];
-          if (!list) return prev;
-          return {
-            ...prev,
-            [id]: list.map((t) => (t.done ? t : { ...t, permissionWait: true })),
-          };
-        });
-        os.showPermissionBubble(id);
-        playPermissionSound();
-      } else if (msg.type === 'subagentToolPermission') {
-        const id = msg.id as number;
-        const parentToolId = msg.parentToolId as string;
-        // Show permission bubble on the sub-agent character
-        const subId = os.getSubagentId(id, parentToolId);
-        if (subId !== null) {
-          os.showPermissionBubble(subId);
-        }
-      } else if (msg.type === 'agentToolPermissionClear') {
-        const id = msg.id as number;
-        setAgentTools((prev) => {
-          const list = prev[id];
-          if (!list) return prev;
-          const hasPermission = list.some((t) => t.permissionWait);
-          if (!hasPermission) return prev;
-          return {
-            ...prev,
-            [id]: list.map((t) => (t.permissionWait ? { ...t, permissionWait: false } : t)),
-          };
-        });
-        os.clearPermissionBubble(id);
-        // Also clear permission bubbles on all sub-agent characters of this parent
-        for (const [subId, meta] of os.subagentMeta) {
-          if (meta.parentAgentId === id) {
-            os.clearPermissionBubble(subId);
-          }
-        }
-      } else if (msg.type === 'subagentToolStart') {
-        const id = msg.id as number;
-        const parentToolId = msg.parentToolId as string;
-        const toolId = msg.toolId as string;
-        const status = msg.status as string;
-        setSubagentTools((prev) => {
-          const agentSubs = prev[id] || {};
-          const list = agentSubs[parentToolId] || [];
-          if (list.some((t) => t.toolId === toolId)) return prev;
-          return {
-            ...prev,
-            [id]: { ...agentSubs, [parentToolId]: [...list, { toolId, status, done: false }] },
-          };
-        });
-        // Update sub-agent character's tool and active state
-        const subId = os.getSubagentId(id, parentToolId);
-        if (subId !== null) {
-          const subToolName = extractToolName(status);
-          os.setAgentTool(subId, subToolName);
-          os.setAgentActive(subId, true);
-        }
-      } else if (msg.type === 'subagentToolDone') {
-        const id = msg.id as number;
-        const parentToolId = msg.parentToolId as string;
-        const toolId = msg.toolId as string;
-        setSubagentTools((prev) => {
-          const agentSubs = prev[id];
-          if (!agentSubs) return prev;
-          const list = agentSubs[parentToolId];
-          if (!list) return prev;
-          return {
-            ...prev,
-            [id]: {
-              ...agentSubs,
-              [parentToolId]: list.map((t) => (t.toolId === toolId ? { ...t, done: true } : t)),
-            },
-          };
-        });
-      } else if (msg.type === 'subagentClear') {
-        const id = msg.id as number;
-        const parentToolId = msg.parentToolId as string;
-        setSubagentTools((prev) => {
-          const agentSubs = prev[id];
-          if (!agentSubs || !(parentToolId in agentSubs)) return prev;
-          const next = { ...agentSubs };
-          delete next[parentToolId];
-          if (Object.keys(next).length === 0) {
-            const outer = { ...prev };
-            delete outer[id];
-            return outer;
-          }
-          return { ...prev, [id]: next };
-        });
-        // Remove sub-agent character
-        os.removeSubagent(id, parentToolId);
-        setSubagentCharacters((prev) =>
-          prev.filter((s) => !(s.parentAgentId === id && s.parentToolId === parentToolId)),
-        );
       } else if (msg.type === 'characterSpritesLoaded') {
         const characters = msg.characters as Array<{
           down: string[][][];

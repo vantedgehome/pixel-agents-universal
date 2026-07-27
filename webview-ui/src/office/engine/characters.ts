@@ -14,13 +14,13 @@ import type { CharacterSprites } from '../sprites/spriteData.js';
 import type { Character, Seat, SpriteData, TileType as TileTypeVal } from '../types.js';
 import { CharacterState, Direction, TILE_SIZE } from '../types.js';
 
-/** Tools that show reading animation instead of typing */
-const READING_TOOLS = new Set(['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch']);
+/** Provider-neutral activity kinds that show reading instead of typing. */
+const READING_ACTIVITIES = new Set(['read', 'search']);
 
 /** @internal */
 export function isReadingTool(tool: string | null): boolean {
   if (!tool) return false;
-  return READING_TOOLS.has(tool);
+  return READING_ACTIVITIES.has(tool);
 }
 
 /** Pixel center of a tile */
